@@ -1,4 +1,9 @@
 {
+  "modelSettings": {
+    "haiku": {
+      "autoCompactWindow": "__GENKI_DELETE_ANY__"
+    }
+  },
   "env": {
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "__GENKI_DELETE_ANY__",
     "ENABLE_EXPERIMENTAL_MCP_CLI": "__GENKI_DELETE_ANY__",
