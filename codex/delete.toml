@@ -2,8 +2,12 @@
 # Use "__GENKI_DELETE_ANY__" to delete a key regardless of its current value.
 
 [features]
+api_key_model_discovery = true
 js_repl = "__GENKI_DELETE_ANY__"
 
 [features.multi_agent_v2]
 hide_spawn_agent_metadata = false
 tool_namespace = "agents"
+
+[model_providers.genki]
+model_catalog_url = "__GENKI_DELETE_ANY__"
