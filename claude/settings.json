@@ -14,7 +14,8 @@
   },
   "env": {
     "ANTHROPIC_BASE_URL": "",
-    "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT": "1"
+    "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT": "1",
+    "CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK": "1"
   },
   "hooks": {
     "PreToolUse": [
