@@ -122,8 +122,7 @@ function Stop-ClaudeDesktopIfNeeded {
 function Get-ResetTargets {
     param(
         [string]$UserHome,
-        [string]$ClaudeConfigDir,
-        [string]$ClaudeStatePath,
+        [string]$SettingsPath,
         [string]$OverrideDir
     )
 
@@ -137,13 +136,26 @@ function Get-ResetTargets {
         }
     }
 
-    & $addTarget 'claude-dir' $ClaudeConfigDir
-    & $addTarget 'claude-json' $ClaudeStatePath
+    $addNormalDir = {
+        param([string]$Prefix, [string]$Dir)
+        & $addTarget "$Prefix-config" (Join-Path $Dir 'claude_desktop_config.json')
+        & $addTarget "$Prefix-dev-settings" (Join-Path $Dir 'developer_settings.json')
+    }
+
+    $addThreepDir = {
+        param([string]$Prefix, [string]$Dir)
+        & $addTarget "$Prefix-config" (Join-Path $Dir 'claude_desktop_config.json')
+        & $addTarget "$Prefix-dev-settings" (Join-Path $Dir 'developer_settings.json')
+        & $addTarget "$Prefix-config-library" (Join-Path $Dir 'configLibrary')
+        & $addTarget "$Prefix-sync-hash" (Join-Path $Dir '.genki-sync-hash')
+    }
+
+    & $addTarget 'claude-settings' $SettingsPath
 
     if (-not [string]::IsNullOrWhiteSpace($OverrideDir)) {
         $trimmed = $OverrideDir.TrimEnd('\', '/')
-        & $addTarget 'desktop-normal' (Join-Path $trimmed 'Claude')
-        & $addTarget 'desktop-3p' (Join-Path $trimmed 'Claude-3p')
+        & $addNormalDir 'desktop-normal' (Join-Path $trimmed 'Claude')
+        & $addThreepDir 'desktop-3p' (Join-Path $trimmed 'Claude-3p')
         return $targets
     }
 
@@ -160,18 +172,18 @@ function Get-ResetTargets {
         $roamingAppData = [Environment]::GetEnvironmentVariable('APPDATA')
     }
 
-    & $addTarget 'desktop-local-normal' (Join-Path $localAppData 'Claude')
-    & $addTarget 'desktop-local-3p' (Join-Path $localAppData 'Claude-3p')
+    & $addNormalDir 'desktop-local-normal' (Join-Path $localAppData 'Claude')
+    & $addThreepDir 'desktop-local-3p' (Join-Path $localAppData 'Claude-3p')
 
     if (-not [string]::IsNullOrWhiteSpace($roamingAppData)) {
-        & $addTarget 'desktop-roaming-normal' (Join-Path $roamingAppData 'Claude')
-        & $addTarget 'desktop-roaming-3p' (Join-Path $roamingAppData 'Claude-3p')
+        & $addNormalDir 'desktop-roaming-normal' (Join-Path $roamingAppData 'Claude')
+        & $addThreepDir 'desktop-roaming-3p' (Join-Path $roamingAppData 'Claude-3p')
     }
 
     $msixLocalCache = Join-Path $localAppData 'Packages\Claude_pzs8sxrjxfjjc\LocalCache'
-    & $addTarget 'desktop-msix-local-3p' (Join-Path $msixLocalCache 'Local\Claude-3p')
-    & $addTarget 'desktop-msix-roaming-normal' (Join-Path $msixLocalCache 'Roaming\Claude')
-    & $addTarget 'desktop-msix-roaming-3p' (Join-Path $msixLocalCache 'Roaming\Claude-3p')
+    & $addThreepDir 'desktop-msix-local-3p' (Join-Path $msixLocalCache 'Local\Claude-3p')
+    & $addNormalDir 'desktop-msix-roaming-normal' (Join-Path $msixLocalCache 'Roaming\Claude')
+    & $addThreepDir 'desktop-msix-roaming-3p' (Join-Path $msixLocalCache 'Roaming\Claude-3p')
 
     return $targets
 }
@@ -210,7 +222,7 @@ if ([string]::IsNullOrWhiteSpace($UserHome)) {
     $UserHome = $HOME
 }
 $ClaudeConfigDirectory = Get-EnvironmentValue 'CLAUDE_CONFIG_DIR' (Join-Path $UserHome '.claude')
-$ClaudeStatePath = Get-EnvironmentValue 'CLAUDE_STATE_PATH' (Join-Path $UserHome '.claude.json')
+$SettingsPath = Get-EnvironmentValue 'CLAUDE_SETTINGS_PATH' (Join-Path $ClaudeConfigDirectory 'settings.json')
 $OverrideDir = [Environment]::GetEnvironmentVariable('CLAUDE_DESKTOP_DATA_DIR')
 $BackupRoot = Get-EnvironmentValue 'GENKI_CLAUDE_RESET_BACKUP_DIR' (Join-Path $UserHome '.genki-claude-reset-backups')
 $RestoreTarget = [Environment]::GetEnvironmentVariable('GENKI_CLAUDE_RESTORE_BACKUP')
@@ -259,7 +271,7 @@ if (-not [string]::IsNullOrWhiteSpace($RestoreTarget)) {
         if (Test-Path -LiteralPath $entry.TargetPath) {
             Remove-Item -LiteralPath $entry.TargetPath -Recurse -Force
             if ($entry.Action -eq 'ABSENT') {
-                Write-Host "Removed test state: $($entry.TargetPath)"
+                Write-Host "Removed test config: $($entry.TargetPath)"
                 $cleanedCount++
             }
         }
@@ -284,7 +296,7 @@ if (-not [string]::IsNullOrWhiteSpace($RestoreTarget)) {
     Write-Host "Restore complete ($restoredCount item(s) restored, $cleanedCount test item(s) removed)."
 }
 else {
-    $targets = Get-ResetTargets -UserHome $UserHome -ClaudeConfigDir $ClaudeConfigDirectory -ClaudeStatePath $ClaudeStatePath -OverrideDir $OverrideDir
+    $targets = Get-ResetTargets -UserHome $UserHome -SettingsPath $SettingsPath -OverrideDir $OverrideDir
 
     $hasAny = $false
     foreach ($target in $targets) {
@@ -295,7 +307,7 @@ else {
     }
 
     if (-not $hasAny) {
-        Write-Host 'Claude Code and Claude Desktop are already in a clean post-install state (nothing to reset).'
+        Write-Host 'Claude Code and Claude Desktop configuration is already clean (nothing to reset).'
         return
     }
 
@@ -331,10 +343,10 @@ else {
     [IO.File]::WriteAllText($manifestPath, (($manifestLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
 
     Write-Host ''
-    Write-Host "Reset complete ($movedCount item(s) moved to backup)."
+    Write-Host "Config reset complete ($movedCount item(s) moved to backup)."
     Write-Host "Backup location: $backupDir"
-    Write-Host 'Note: User files in ~/Claude (if any) were not touched.'
-    Write-Host 'To restore your previous state after testing:'
+    Write-Host 'Preserved: chat/Cowork history, vm_bundles/, Claude Code projects, and ~/Claude.'
+    Write-Host 'To restore your previous configuration after testing:'
     Write-Host "  `$env:GENKI_CLAUDE_RESTORE_BACKUP = '$backupDir'; <reset command>"
     Write-Host "  (or set `$env:GENKI_CLAUDE_RESTORE_BACKUP = 'latest')"
 }

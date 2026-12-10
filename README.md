@@ -63,9 +63,9 @@ irm https://raw.githubusercontent.com/genkisystem/config-genki-ai-tools/main/cla
 curl -fsSL https://raw.githubusercontent.com/genkisystem/config-genki-ai-tools/main/claude/config.cmd -o config.cmd && config.cmd && del config.cmd
 ```
 
-## Reset Claude Code and Claude Desktop (for testing)
+## Reset Claude Code and Claude Desktop configuration (for testing)
 
-To reset local Claude Code and Claude Desktop state back to a clean post-install state (without uninstalling the apps or touching `~/Claude` user files), run the reset script. Existing files are moved into `~/.genki-claude-reset-backups/<timestamp>/` with a manifest so you can restore them afterward.
+To reset only the local configuration files (`settings.json`, `configLibrary/`, `claude_desktop_config.json`, `developer_settings.json`, `.genki-sync-hash`) while preserving chat/Cowork history, `vm_bundles/`, `~/.claude/projects/`, `~/.claude.json`, and `~/Claude`, run the reset script. Existing configuration items are moved into `~/.genki-claude-reset-backups/<timestamp>/` with a manifest so you can restore them afterward.
 
 ### macOS, Linux, WSL
 

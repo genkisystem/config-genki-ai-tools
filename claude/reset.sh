@@ -4,8 +4,7 @@ set -eu
 
 umask 077
 
-CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-CLAUDE_JSON_PATH="${CLAUDE_STATE_PATH:-$HOME/.claude.json}"
+SETTINGS_PATH="${CLAUDE_SETTINGS_PATH:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json}"
 BACKUP_ROOT="${GENKI_CLAUDE_RESET_BACKUP_DIR:-$HOME/.genki-claude-reset-backups}"
 RESTORE_TARGET="${GENKI_CLAUDE_RESTORE_BACKUP:-}"
 
@@ -98,54 +97,54 @@ quit_claude_desktop() {
   fi
 }
 
+append_desktop_targets() {
+  list_file=$1
+  prefix=$2
+  normal_dir=$3
+  threep_dir=$4
+
+  printf '%s-normal-config\t%s\n' "$prefix" "${normal_dir}/claude_desktop_config.json" >> "$list_file"
+  printf '%s-normal-dev-settings\t%s\n' "$prefix" "${normal_dir}/developer_settings.json" >> "$list_file"
+  printf '%s-3p-config\t%s\n' "$prefix" "${threep_dir}/claude_desktop_config.json" >> "$list_file"
+  printf '%s-3p-dev-settings\t%s\n' "$prefix" "${threep_dir}/developer_settings.json" >> "$list_file"
+  printf '%s-3p-config-library\t%s\n' "$prefix" "${threep_dir}/configLibrary" >> "$list_file"
+  printf '%s-3p-sync-hash\t%s\n' "$prefix" "${threep_dir}/.genki-sync-hash" >> "$list_file"
+}
+
 collect_targets() {
   target_list_file=$1
   : > "$target_list_file"
 
-  printf 'claude-dir\t%s\n' "$CLAUDE_DIR" >> "$target_list_file"
-  printf 'claude-json\t%s\n' "$CLAUDE_JSON_PATH" >> "$target_list_file"
+  printf 'claude-settings\t%s\n' "$SETTINGS_PATH" >> "$target_list_file"
 
   if [ -n "${CLAUDE_DESKTOP_DATA_DIR:-}" ]; then
     desktop_base=${CLAUDE_DESKTOP_DATA_DIR%/}
-    printf 'desktop-normal\t%s\n' "${desktop_base}/Claude" >> "$target_list_file"
-    printf 'desktop-3p\t%s\n' "${desktop_base}/Claude-3p" >> "$target_list_file"
+    append_desktop_targets "$target_list_file" "desktop" "${desktop_base}/Claude" "${desktop_base}/Claude-3p"
     return 0
   fi
 
   os=$(uname -s)
   case "$os" in
     Darwin)
-      printf 'desktop-normal\t%s\n' "$HOME/Library/Application Support/Claude" >> "$target_list_file"
-      printf 'desktop-3p\t%s\n' "$HOME/Library/Application Support/Claude-3p" >> "$target_list_file"
-      printf 'desktop-cache\t%s\n' "$HOME/Library/Caches/com.anthropic.claudefordesktop" >> "$target_list_file"
-      printf 'desktop-cache-shipit\t%s\n' "$HOME/Library/Caches/com.anthropic.claudefordesktop.ShipIt" >> "$target_list_file"
-      printf 'desktop-cache-plugins\t%s\n' "$HOME/Library/Caches/claude-hostloop-plugins" >> "$target_list_file"
-      printf 'desktop-prefs\t%s\n' "$HOME/Library/Preferences/com.anthropic.claudefordesktop.plist" >> "$target_list_file"
-      printf 'desktop-http-storage\t%s\n' "$HOME/Library/HTTPStorages/com.anthropic.claudefordesktop" >> "$target_list_file"
-      printf 'desktop-saved-state\t%s\n' "$HOME/Library/Saved Application State/com.anthropic.claudefordesktop.savedState" >> "$target_list_file"
-      printf 'desktop-logs-normal\t%s\n' "$HOME/Library/Logs/Claude" >> "$target_list_file"
-      printf 'desktop-logs-3p\t%s\n' "$HOME/Library/Logs/Claude-3p" >> "$target_list_file"
+      append_desktop_targets "$target_list_file" "desktop" \
+        "$HOME/Library/Application Support/Claude" \
+        "$HOME/Library/Application Support/Claude-3p"
       ;;
     Linux)
       if is_wsl; then
-        log "Note: Running on WSL — only resetting WSL Claude Code state. Run claude/reset.ps1 in Windows PowerShell to reset Claude Desktop on Windows."
+        log "Note: Running on WSL — only resetting WSL Claude Code settings.json. Run claude/reset.ps1 in Windows PowerShell to reset Claude Desktop config on Windows."
         return 0
       fi
       case "${XDG_CONFIG_HOME:-}" in
         /*) xdg_config=${XDG_CONFIG_HOME%/} ;;
         *) xdg_config="$HOME/.config" ;;
       esac
-      case "${XDG_CACHE_HOME:-}" in
-        /*) xdg_cache=${XDG_CACHE_HOME%/} ;;
-        *) xdg_cache="$HOME/.cache" ;;
-      esac
-      printf 'desktop-normal\t%s\n' "${xdg_config}/Claude" >> "$target_list_file"
-      printf 'desktop-3p\t%s\n' "${xdg_config}/Claude-3p" >> "$target_list_file"
-      printf 'desktop-cache-normal\t%s\n' "${xdg_cache}/Claude" >> "$target_list_file"
-      printf 'desktop-cache-3p\t%s\n' "${xdg_cache}/Claude-3p" >> "$target_list_file"
+      append_desktop_targets "$target_list_file" "desktop" \
+        "${xdg_config}/Claude" \
+        "${xdg_config}/Claude-3p"
       ;;
     *)
-      log "Note: Unsupported OS ($os) for Claude Desktop reset; only resetting Claude Code state."
+      log "Note: Unsupported OS ($os) for Claude Desktop reset; only resetting Claude Code settings.json."
       ;;
   esac
 }
@@ -165,7 +164,7 @@ do_reset() {
   done < "$TMP_LIST"
 
   if [ "$has_any" != "true" ]; then
-    log "Claude Code and Claude Desktop are already in a clean post-install state (nothing to reset)."
+    log "Claude Code and Claude Desktop configuration is already clean (nothing to reset)."
     return 0
   fi
 
@@ -195,15 +194,11 @@ do_reset() {
     fi
   done < "$TMP_LIST"
 
-  if [ -z "${CLAUDE_DESKTOP_DATA_DIR:-}" ] && [ "$(uname -s)" = "Darwin" ] && command -v defaults >/dev/null 2>&1; then
-    defaults delete com.anthropic.claudefordesktop >/dev/null 2>&1 || true
-  fi
-
   log ""
-  log "Reset complete ($moved_count item(s) moved to backup)."
+  log "Config reset complete ($moved_count item(s) moved to backup)."
   log "Backup location: $backup_dir"
-  log "Note: User files in ~/Claude (if any) were not touched."
-  log "To restore your previous state after testing:"
+  log "Preserved: chat/Cowork history, vm_bundles/, Claude Code projects, and ~/Claude."
+  log "To restore your previous configuration after testing:"
   log "  GENKI_CLAUDE_RESTORE_BACKUP=\"$backup_dir\" <reset command>"
   log "  (or set GENKI_CLAUDE_RESTORE_BACKUP=latest)"
 }
@@ -230,7 +225,6 @@ do_restore() {
   restore_dir=$(resolve_restore_dir)
   manifest="$restore_dir/manifest.tsv"
 
-  # Pre-validate manifest entries before mutating anything
   while IFS='	' read -r action item_key target_path; do
     is_safe_path "$target_path" || fail "refusing to restore unsafe path from manifest: $target_path"
     case "$action" in
@@ -256,7 +250,7 @@ do_restore() {
     if [ -e "$target_path" ] || [ -L "$target_path" ]; then
       rm -rf "$target_path"
       if [ "$action" = "ABSENT" ]; then
-        log "Removed test state: $target_path"
+        log "Removed test config: $target_path"
         cleaned_count=$((cleaned_count + 1))
       fi
     fi
@@ -268,10 +262,6 @@ do_restore() {
       restored_count=$((restored_count + 1))
     fi
   done < "$manifest"
-
-  if [ -z "${CLAUDE_DESKTOP_DATA_DIR:-}" ] && [ "$(uname -s)" = "Darwin" ] && command -v defaults >/dev/null 2>&1; then
-    defaults read com.anthropic.claudefordesktop >/dev/null 2>&1 || true
-  fi
 
   rm -f "$manifest"
   rmdir "$restore_dir" 2>/dev/null || true
