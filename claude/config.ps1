@@ -3,6 +3,8 @@ $ProgressPreference = 'SilentlyContinue'
 
 $RepositoryRawUrl = 'https://raw.githubusercontent.com/genkisystem/config-genki-ai-tools/main'
 $FqVersion = '0.17.0'
+$ClaudeDesktopProfileId = '7f3c9a2e-4d1b-4e8a-9c5f-2a6b8d0e4f1a'
+$ClaudeDesktopProfileName = 'Genki'
 
 function Get-EnvironmentValue {
     param([string]$Name, [string]$DefaultValue)
@@ -20,15 +22,331 @@ function Download-File {
     Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Destination
 }
 
-function Backup-File {
-    if (Test-Path -LiteralPath $SettingsPath -PathType Leaf) {
+function Backup-TargetFile {
+    param([string]$Path)
+
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
         $timestamp = Get-Date -Format 'yyyyMMddHHmmss'
-        $backup = "$SettingsPath.bak.$timestamp"
+        $backup = "$Path.bak.$timestamp"
         if (Test-Path -LiteralPath $backup) {
             $backup = "$backup.$PID"
         }
-        Copy-Item -LiteralPath $SettingsPath -Destination $backup
+        Copy-Item -LiteralPath $Path -Destination $backup
         Write-Host "Backup: $backup"
+    }
+}
+
+function Backup-File {
+    Backup-TargetFile -Path $SettingsPath
+}
+
+function Invoke-FqCommand {
+    param(
+        [string]$FqPath,
+        [string[]]$Arguments,
+        [string]$ErrorMessage
+    )
+
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = & $FqPath @Arguments 2>&1
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+
+    if ($exitCode -ne 0) {
+        throw "$ErrorMessage`n$($output -join "`n")"
+    }
+
+    return ($output -join "`n")
+}
+
+function Load-ExistingJsonOrEmpty {
+    param(
+        [string]$FqPath,
+        [string]$SourcePath,
+        [string]$DestinationPath,
+        [string]$Label,
+        [string]$ValidationQueryPath
+    )
+
+    if (Test-Path -LiteralPath $SourcePath -PathType Leaf) {
+        Copy-Item -LiteralPath $SourcePath -Destination $DestinationPath
+    }
+    else {
+        [IO.File]::WriteAllText($DestinationPath, "{}`n", [Text.UTF8Encoding]::new($false))
+    }
+
+    Assert-ValidJsonObjectFile -FqPath $FqPath -Path $DestinationPath -Label $Label -QueryPath $ValidationQueryPath
+}
+
+function Commit-JsonFile {
+    param(
+        [string]$FqPath,
+        [string]$SourcePath,
+        [string]$DestinationPath,
+        [string]$Label,
+        [string]$ValidationQueryPath
+    )
+
+    Assert-ValidJsonObjectFile -FqPath $FqPath -Path $SourcePath -Label $Label -QueryPath $ValidationQueryPath
+
+    $stagedBytes = [IO.File]::ReadAllBytes($SourcePath)
+    if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) {
+        $existingBytes = [IO.File]::ReadAllBytes($DestinationPath)
+        if ($existingBytes.Length -eq $stagedBytes.Length) {
+            $same = $true
+            for ($i = 0; $i -lt $existingBytes.Length; $i++) {
+                if ($existingBytes[$i] -ne $stagedBytes[$i]) {
+                    $same = $false
+                    break
+                }
+            }
+            if ($same) {
+                return
+            }
+        }
+    }
+
+    $targetDir = Split-Path -Parent $DestinationPath
+    New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+
+    $script:ActiveStage = Join-Path $targetDir ('.genki-config-' + [Guid]::NewGuid().ToString('N'))
+    [IO.File]::WriteAllBytes($script:ActiveStage, $stagedBytes)
+    Backup-TargetFile -Path $DestinationPath
+    Move-Item -LiteralPath $script:ActiveStage -Destination $DestinationPath -Force
+    $script:ActiveStage = $null
+    Write-Host "Updated: $DestinationPath"
+}
+
+function Configure-ClaudeDesktop {
+    param(
+        [string]$FqPath,
+        [string]$SettingsPath,
+        [string]$TemporaryDirectory,
+        [string]$ValidationQueryPath
+    )
+
+    $skipValue = [Environment]::GetEnvironmentVariable('GENKI_CLAUDE_DESKTOP_SKIP')
+    if (-not [string]::IsNullOrWhiteSpace($skipValue)) {
+        switch ($skipValue.Trim().ToLowerInvariant()) {
+            '1' { Write-Host 'Skipping Claude Desktop configuration (GENKI_CLAUDE_DESKTOP_SKIP is set).'; return }
+            'true' { Write-Host 'Skipping Claude Desktop configuration (GENKI_CLAUDE_DESKTOP_SKIP is set).'; return }
+            'yes' { Write-Host 'Skipping Claude Desktop configuration (GENKI_CLAUDE_DESKTOP_SKIP is set).'; return }
+        }
+    }
+
+    $credsQuery = @'
+{
+  token: (
+    if has("env")
+      and (.env | type == "object")
+      and (.env | has("ANTHROPIC_AUTH_TOKEN"))
+      and (.env.ANTHROPIC_AUTH_TOKEN | type == "string")
+      and (.env.ANTHROPIC_AUTH_TOKEN | test("\\S"))
+    then
+      .env.ANTHROPIC_AUTH_TOKEN
+    else
+      null
+    end
+  ),
+  base_url: (
+    if has("env")
+      and (.env | type == "object")
+      and (.env | has("ANTHROPIC_BASE_URL"))
+      and (.env.ANTHROPIC_BASE_URL | type == "string")
+      and (.env.ANTHROPIC_BASE_URL | test("\\S"))
+    then
+      (.env.ANTHROPIC_BASE_URL | sub("^\\s+"; "") | sub("\\s+$"; "") | sub("/+$"; ""))
+    else
+      null
+    end
+  )
+}
+'@
+    $credsQueryPath = Join-Path $TemporaryDirectory 'desktop-creds.fq'
+    [IO.File]::WriteAllText($credsQueryPath, $credsQuery, [Text.UTF8Encoding]::new($false))
+
+    $credsFile = Join-Path $TemporaryDirectory 'desktop-creds.json'
+    $credsJson = Invoke-FqCommand -FqPath $FqPath -Arguments @('-d', 'json', '-V', '-f', $credsQueryPath, $SettingsPath) -ErrorMessage "Could not read credentials from $SettingsPath for Claude Desktop configuration."
+    [IO.File]::WriteAllText($credsFile, ($credsJson + "`n"), [Text.UTF8Encoding]::new($false))
+
+    $credsReadyQueryPath = Join-Path $TemporaryDirectory 'desktop-creds-ready.fq'
+    [IO.File]::WriteAllText($credsReadyQueryPath, '(.token != null) and (.base_url != null)', [Text.UTF8Encoding]::new($false))
+    $credsReady = (Invoke-FqCommand -FqPath $FqPath -Arguments @('-r', '-f', $credsReadyQueryPath, $credsFile) -ErrorMessage 'Could not inspect Claude Desktop credentials.').Trim().ToLowerInvariant()
+    if ($credsReady -ne 'true') {
+        Write-Host 'Skipping Claude Desktop configuration: ANTHROPIC_AUTH_TOKEN and ANTHROPIC_BASE_URL are required.'
+        return
+    }
+
+    $urlValidQueryPath = Join-Path $TemporaryDirectory 'desktop-url-valid.fq'
+    [IO.File]::WriteAllText($urlValidQueryPath, '.base_url | test("^(https://|http://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?(/|$))")', [Text.UTF8Encoding]::new($false))
+    $urlValid = (Invoke-FqCommand -FqPath $FqPath -Arguments @('-r', '-f', $urlValidQueryPath, $credsFile) -ErrorMessage 'Could not validate ANTHROPIC_BASE_URL for Claude Desktop.').Trim().ToLowerInvariant()
+    if ($urlValid -ne 'true') {
+        Write-Host 'Warning: Skipping Claude Desktop configuration because ANTHROPIC_BASE_URL must start with https:// (or http://localhost / http://127.0.0.1).'
+        return
+    }
+
+    $overrideDir = [Environment]::GetEnvironmentVariable('CLAUDE_DESKTOP_DATA_DIR')
+    $deploymentConfigPaths = New-Object 'System.Collections.Generic.List[string]'
+    $seenPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+
+    if (-not [string]::IsNullOrWhiteSpace($overrideDir)) {
+        $trimmedOverride = $overrideDir.TrimEnd('\', '/')
+        $threepDir = Join-Path $trimmedOverride 'Claude-3p'
+        $candidates = @(
+            (Join-Path $threepDir 'claude_desktop_config.json'),
+            (Join-Path (Join-Path $trimmedOverride 'Claude') 'claude_desktop_config.json')
+        )
+    }
+    else {
+        $localAppData = [Environment]::GetFolderPath('LocalApplicationData')
+        if ([string]::IsNullOrWhiteSpace($localAppData)) {
+            $localAppData = [Environment]::GetEnvironmentVariable('LOCALAPPDATA')
+        }
+        if ([string]::IsNullOrWhiteSpace($localAppData)) {
+            $localAppData = Join-Path $UserHome 'AppData\Local'
+        }
+        $roamingAppData = [Environment]::GetFolderPath('ApplicationData')
+        if ([string]::IsNullOrWhiteSpace($roamingAppData)) {
+            $roamingAppData = [Environment]::GetEnvironmentVariable('APPDATA')
+        }
+
+        $localThreepDir = Join-Path $localAppData 'Claude-3p'
+        $msixLocalThreepDir = Join-Path $localAppData 'Packages\Claude_pzs8sxrjxfjjc\LocalCache\Local\Claude-3p'
+        $osBuild = [Environment]::OSVersion.Version.Build
+        if (
+            (-not (Test-Path -LiteralPath $localThreepDir -PathType Container)) -and
+            ($osBuild -gt 0) -and ($osBuild -lt 22000) -and
+            (Test-Path -LiteralPath $msixLocalThreepDir -PathType Container)
+        ) {
+            $threepDir = $msixLocalThreepDir
+        }
+        else {
+            $threepDir = $localThreepDir
+        }
+
+        $candidates = @(
+            (Join-Path $threepDir 'claude_desktop_config.json'),
+            (Join-Path (Join-Path $localAppData 'Claude') 'claude_desktop_config.json')
+        )
+        if (-not [string]::IsNullOrWhiteSpace($roamingAppData)) {
+            $candidates += (Join-Path (Join-Path $roamingAppData 'Claude') 'claude_desktop_config.json')
+        }
+        $msixRoamingClaudeDir = Join-Path $localAppData 'Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude'
+        if (Test-Path -LiteralPath $msixRoamingClaudeDir -PathType Container) {
+            $candidates += (Join-Path $msixRoamingClaudeDir 'claude_desktop_config.json')
+        }
+    }
+
+    foreach ($candidate in $candidates) {
+        if ($seenPaths.Add($candidate)) {
+            $deploymentConfigPaths.Add($candidate)
+        }
+    }
+
+    $libraryDir = Join-Path $threepDir 'configLibrary'
+    $profilePath = Join-Path $libraryDir "$ClaudeDesktopProfileId.json"
+    $metaPath = Join-Path $libraryDir '_meta.json'
+
+    $deploymentQueryPath = Join-Path $TemporaryDirectory 'desktop-deployment.fq'
+    [IO.File]::WriteAllText($deploymentQueryPath, '.deploymentMode = "3p"', [Text.UTF8Encoding]::new($false))
+
+    $profileQuery = @'
+.[0] as $current
+| .[1] as $creds
+| $current
+| .inferenceProvider = "gateway"
+| .inferenceCredentialKind = "static"
+| .inferenceGatewayBaseUrl = $creds.base_url
+| .inferenceGatewayApiKey = $creds.token
+| .inferenceGatewayAuthScheme = "bearer"
+| .disableDeploymentModeChooser = true
+'@
+    $profileQueryPath = Join-Path $TemporaryDirectory 'desktop-profile.fq'
+    [IO.File]::WriteAllText($profileQueryPath, $profileQuery, [Text.UTF8Encoding]::new($false))
+
+    $metaQuery = @'
+.[0] as $current
+| .[1] as $profile
+| (
+    if ($current | has("entries")) then
+      if ($current.entries | type) == "array" then
+        $current
+      else
+        error("Claude Desktop _meta.json entries must be an array")
+      end
+    else
+      $current + {entries: []}
+    end
+  )
+| if ([.entries[] | select(type == "object" and .id? == $profile.id)] | length) > 0 then
+    .entries = [
+      .entries[]
+      | if (type == "object" and .id? == $profile.id) then
+          . + {id: $profile.id, name: $profile.name}
+        else
+          .
+        end
+    ]
+  else
+    .entries += [{id: $profile.id, name: $profile.name}]
+  end
+| .appliedId = $profile.id
+'@
+    $metaQueryPath = Join-Path $TemporaryDirectory 'desktop-meta.fq'
+    [IO.File]::WriteAllText($metaQueryPath, $metaQuery, [Text.UTF8Encoding]::new($false))
+
+    $profileMetaFile = Join-Path $TemporaryDirectory 'desktop-profile-meta.json'
+    $profileMetaJson = "{`"id`":`"$ClaudeDesktopProfileId`",`"name`":`"$ClaudeDesktopProfileName`"}`n"
+    [IO.File]::WriteAllText($profileMetaFile, $profileMetaJson, [Text.UTF8Encoding]::new($false))
+
+    $profileCurrent = Join-Path $TemporaryDirectory 'desktop-profile-current.json'
+    $metaCurrent = Join-Path $TemporaryDirectory 'desktop-meta-current.json'
+    Load-ExistingJsonOrEmpty -FqPath $FqPath -SourcePath $profilePath -DestinationPath $profileCurrent -Label "The existing Claude Desktop profile file ($profilePath)" -ValidationQueryPath $ValidationQueryPath
+    Load-ExistingJsonOrEmpty -FqPath $FqPath -SourcePath $metaPath -DestinationPath $metaCurrent -Label "The existing Claude Desktop _meta.json file ($metaPath)" -ValidationQueryPath $ValidationQueryPath
+
+    $profileOut = Join-Path $TemporaryDirectory 'desktop-profile-out.json'
+    $profileRendered = Invoke-FqCommand -FqPath $FqPath -Arguments @('-d', 'json', '-V', '-s', '-f', $profileQueryPath, $profileCurrent, $credsFile) -ErrorMessage "Could not render Claude Desktop gateway profile ($profilePath)."
+    [IO.File]::WriteAllText($profileOut, ($profileRendered + "`n"), [Text.UTF8Encoding]::new($false))
+    Assert-ValidJsonObjectFile -FqPath $FqPath -Path $profileOut -Label 'The rendered Claude Desktop gateway profile' -QueryPath $ValidationQueryPath
+
+    $metaOut = Join-Path $TemporaryDirectory 'desktop-meta-out.json'
+    $metaRendered = Invoke-FqCommand -FqPath $FqPath -Arguments @('-d', 'json', '-V', '-s', '-f', $metaQueryPath, $metaCurrent, $profileMetaFile) -ErrorMessage "Could not render Claude Desktop _meta.json ($metaPath)."
+    [IO.File]::WriteAllText($metaOut, ($metaRendered + "`n"), [Text.UTF8Encoding]::new($false))
+    Assert-ValidJsonObjectFile -FqPath $FqPath -Path $metaOut -Label 'The rendered Claude Desktop _meta.json' -QueryPath $ValidationQueryPath
+
+    $stagedDeploymentConfigs = @()
+    $index = 0
+    foreach ($configPath in $deploymentConfigPaths) {
+        $currentCopy = Join-Path $TemporaryDirectory "desktop-deploy-current-$index.json"
+        $outFile = Join-Path $TemporaryDirectory "desktop-deploy-out-$index.json"
+        Load-ExistingJsonOrEmpty -FqPath $FqPath -SourcePath $configPath -DestinationPath $currentCopy -Label "The existing Claude Desktop config file ($configPath)" -ValidationQueryPath $ValidationQueryPath
+        $rendered = Invoke-FqCommand -FqPath $FqPath -Arguments @('-d', 'json', '-V', '-f', $deploymentQueryPath, $currentCopy) -ErrorMessage "Could not render Claude Desktop config ($configPath)."
+        [IO.File]::WriteAllText($outFile, ($rendered + "`n"), [Text.UTF8Encoding]::new($false))
+        Assert-ValidJsonObjectFile -FqPath $FqPath -Path $outFile -Label "The rendered Claude Desktop config ($configPath)" -QueryPath $ValidationQueryPath
+        $stagedDeploymentConfigs += [PSCustomObject]@{
+            Source      = $outFile
+            Destination = $configPath
+        }
+        $index++
+    }
+
+    Commit-JsonFile -FqPath $FqPath -SourcePath $profileOut -DestinationPath $profilePath -Label 'The Claude Desktop gateway profile' -ValidationQueryPath $ValidationQueryPath
+    Commit-JsonFile -FqPath $FqPath -SourcePath $metaOut -DestinationPath $metaPath -Label 'The Claude Desktop _meta.json' -ValidationQueryPath $ValidationQueryPath
+    foreach ($entry in $stagedDeploymentConfigs) {
+        Commit-JsonFile -FqPath $FqPath -SourcePath $entry.Source -DestinationPath $entry.Destination -Label "The Claude Desktop config ($($entry.Destination))" -ValidationQueryPath $ValidationQueryPath
+    }
+
+    Remove-Item -LiteralPath $credsFile, $profileOut -Force -ErrorAction SilentlyContinue
+
+    Write-Host "Claude Desktop 3P configuration updated (profile: $ClaudeDesktopProfileName)."
+    $runningClaude = Get-Process -Name 'claude' -ErrorAction SilentlyContinue
+    if ($null -ne $runningClaude) {
+        Write-Host 'Note: Claude Desktop appears to be running. Fully quit Claude Desktop (including from the system tray) and reopen it to apply the new configuration.'
     }
 }
 
@@ -501,6 +819,7 @@ fromjson
     $ActiveStage = $null
 
     Write-Host "Updated: $SettingsPath"
+    Configure-ClaudeDesktop -FqPath $FqPath -SettingsPath $SettingsPath -TemporaryDirectory $TempDir -ValidationQueryPath $validationQueryPath
     Write-Host 'Claude configuration installed successfully. Managed values override matching local values.'
 }
 finally {

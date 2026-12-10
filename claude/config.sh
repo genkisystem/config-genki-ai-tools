@@ -4,6 +4,8 @@ set -eu
 
 REPOSITORY_RAW_URL="https://raw.githubusercontent.com/genkisystem/config-genki-ai-tools/main"
 FQ_VERSION="0.17.0"
+CLAUDE_DESKTOP_PROFILE_ID="7f3c9a2e-4d1b-4e8a-9c5f-2a6b8d0e4f1a"
+CLAUDE_DESKTOP_PROFILE_NAME="Genki"
 
 CONFIG_BASE_URL="${GENKI_CONFIG_BASE_URL:-$REPOSITORY_RAW_URL}"
 SETTINGS_URL="${GENKI_CLAUDE_SETTINGS_URL:-${CONFIG_BASE_URL%/}/claude/settings.json}"
@@ -104,16 +106,21 @@ install_fq() {
   chmod +x "$FQ_PATH"
 }
 
-backup_file() {
-  if [ -f "$SETTINGS_PATH" ]; then
+backup_target_file() {
+  backup_src=$1
+  if [ -f "$backup_src" ]; then
     timestamp=$(date '+%Y%m%d%H%M%S')
-    backup="${SETTINGS_PATH}.bak.${timestamp}"
+    backup="${backup_src}.bak.${timestamp}"
     if [ -e "$backup" ]; then
       backup="${backup}.$$"
     fi
-    cp -p "$SETTINGS_PATH" "$backup"
+    cp -p "$backup_src" "$backup"
     log "Backup: $backup"
   fi
+}
+
+backup_file() {
+  backup_target_file "$SETTINGS_PATH"
 }
 
 assert_valid_json_object() {
@@ -418,5 +425,268 @@ backup_file
 mv -f "$ACTIVE_STAGE" "$SETTINGS_PATH"
 ACTIVE_STAGE=""
 
+is_wsl() {
+  if [ -n "${WSL_DISTRO_NAME:-}" ] || [ -n "${WSL_INTEROP:-}" ]; then
+    return 0
+  fi
+  if [ -r /proc/version ] && grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+resolve_desktop_dirs() {
+  if [ -n "${CLAUDE_DESKTOP_DATA_DIR:-}" ]; then
+    desktop_base=${CLAUDE_DESKTOP_DATA_DIR%/}
+    DESKTOP_NORMAL_DIR="${desktop_base}/Claude"
+    DESKTOP_THREEP_DIR="${desktop_base}/Claude-3p"
+    return 0
+  fi
+
+  desktop_os=$(uname -s)
+  case "$desktop_os" in
+    Darwin)
+      DESKTOP_NORMAL_DIR="$HOME/Library/Application Support/Claude"
+      DESKTOP_THREEP_DIR="$HOME/Library/Application Support/Claude-3p"
+      return 0
+      ;;
+    Linux)
+      if is_wsl; then
+        log "Skipping Claude Desktop configuration on WSL. Run claude/config.ps1 in Windows PowerShell to configure Claude Desktop on Windows."
+        return 1
+      fi
+      case "${XDG_CONFIG_HOME:-}" in
+        /*) desktop_xdg_base=${XDG_CONFIG_HOME%/} ;;
+        *) desktop_xdg_base="$HOME/.config" ;;
+      esac
+      DESKTOP_NORMAL_DIR="${desktop_xdg_base}/Claude"
+      DESKTOP_THREEP_DIR="${desktop_xdg_base}/Claude-3p"
+      return 0
+      ;;
+    *)
+      log "Skipping Claude Desktop configuration: unsupported OS ($desktop_os)."
+      return 1
+      ;;
+  esac
+}
+
+load_existing_json_or_empty() {
+  src_file=$1
+  dst_file=$2
+  src_label=$3
+
+  if [ -f "$src_file" ]; then
+    cp "$src_file" "$dst_file"
+  else
+    printf '{}\n' > "$dst_file"
+  fi
+  assert_valid_json_object "$dst_file" "$src_label"
+}
+
+commit_json_file() {
+  commit_src=$1
+  commit_dst=$2
+  commit_label=$3
+
+  assert_valid_json_object "$commit_src" "$commit_label"
+
+  if [ -f "$commit_dst" ] && cmp -s "$commit_dst" "$commit_src"; then
+    chmod 600 "$commit_dst"
+    return 0
+  fi
+
+  commit_dir=$(dirname "$commit_dst")
+  mkdir -p "$commit_dir"
+
+  ACTIVE_STAGE=$(mktemp "$commit_dir/.genki-config.XXXXXX")
+  cp "$commit_src" "$ACTIVE_STAGE"
+  chmod 600 "$ACTIVE_STAGE"
+  backup_target_file "$commit_dst"
+  mv -f "$ACTIVE_STAGE" "$commit_dst"
+  ACTIVE_STAGE=""
+  log "Updated: $commit_dst"
+}
+
+DESKTOP_DEPLOYMENT_QUERY='
+.deploymentMode = "3p"
+'
+
+DESKTOP_PROFILE_QUERY='
+.[0] as $current
+| .[1] as $creds
+| $current
+| .inferenceProvider = "gateway"
+| .inferenceCredentialKind = "static"
+| .inferenceGatewayBaseUrl = $creds.base_url
+| .inferenceGatewayApiKey = $creds.token
+| .inferenceGatewayAuthScheme = "bearer"
+| .disableDeploymentModeChooser = true
+'
+
+DESKTOP_META_QUERY='
+.[0] as $current
+| .[1] as $profile
+| (
+    if ($current | has("entries")) then
+      if ($current.entries | type) == "array" then
+        $current
+      else
+        error("Claude Desktop _meta.json entries must be an array")
+      end
+    else
+      $current + {entries: []}
+    end
+  )
+| if ([.entries[] | select(type == "object" and .id? == $profile.id)] | length) > 0 then
+    .entries = [
+      .entries[]
+      | if (type == "object" and .id? == $profile.id) then
+          . + {id: $profile.id, name: $profile.name}
+        else
+          .
+        end
+    ]
+  else
+    .entries += [{id: $profile.id, name: $profile.name}]
+  end
+| .appliedId = $profile.id
+'
+
+configure_claude_desktop() {
+  case "${GENKI_CLAUDE_DESKTOP_SKIP:-}" in
+    1|true|TRUE|yes|YES)
+      log "Skipping Claude Desktop configuration (GENKI_CLAUDE_DESKTOP_SKIP is set)."
+      return 0
+      ;;
+  esac
+
+  if ! resolve_desktop_dirs; then
+    return 0
+  fi
+
+  desktop_creds_file="$TMP_DIR/desktop-creds.json"
+  if ! "$FQ_PATH" -d json -V '
+    {
+      token: (
+        if has("env")
+          and (.env | type == "object")
+          and (.env | has("ANTHROPIC_AUTH_TOKEN"))
+          and (.env.ANTHROPIC_AUTH_TOKEN | type == "string")
+          and (.env.ANTHROPIC_AUTH_TOKEN | test("\\S"))
+        then
+          .env.ANTHROPIC_AUTH_TOKEN
+        else
+          null
+        end
+      ),
+      base_url: (
+        if has("env")
+          and (.env | type == "object")
+          and (.env | has("ANTHROPIC_BASE_URL"))
+          and (.env.ANTHROPIC_BASE_URL | type == "string")
+          and (.env.ANTHROPIC_BASE_URL | test("\\S"))
+        then
+          (.env.ANTHROPIC_BASE_URL | sub("^\\s+"; "") | sub("\\s+$"; "") | sub("/+$"; ""))
+        else
+          null
+        end
+      )
+    }
+  ' "$SETTINGS_PATH" < /dev/null > "$desktop_creds_file"; then
+    fail "could not read credentials from $SETTINGS_PATH for Claude Desktop configuration"
+  fi
+  chmod 600 "$desktop_creds_file"
+
+  desktop_creds_ready=$(
+    "$FQ_PATH" -r '(.token != null) and (.base_url != null)' "$desktop_creds_file" < /dev/null
+  ) || fail "could not inspect Claude Desktop credentials"
+
+  if [ "$desktop_creds_ready" != "true" ]; then
+    log "Skipping Claude Desktop configuration: ANTHROPIC_AUTH_TOKEN and ANTHROPIC_BASE_URL are required."
+    return 0
+  fi
+
+  desktop_url_valid=$(
+    "$FQ_PATH" -r '
+      .base_url | test("^(https://|http://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?(/|$))")
+    ' "$desktop_creds_file" < /dev/null
+  ) || fail "could not validate ANTHROPIC_BASE_URL for Claude Desktop"
+
+  if [ "$desktop_url_valid" != "true" ]; then
+    log "Warning: Skipping Claude Desktop configuration because ANTHROPIC_BASE_URL must start with https:// (or http://localhost / http://127.0.0.1)."
+    return 0
+  fi
+
+  desktop_normal_config="$DESKTOP_NORMAL_DIR/claude_desktop_config.json"
+  desktop_threep_config="$DESKTOP_THREEP_DIR/claude_desktop_config.json"
+  desktop_library_dir="$DESKTOP_THREEP_DIR/configLibrary"
+  desktop_profile_path="$desktop_library_dir/${CLAUDE_DESKTOP_PROFILE_ID}.json"
+  desktop_meta_path="$desktop_library_dir/_meta.json"
+
+  load_existing_json_or_empty "$desktop_normal_config" "$TMP_DIR/desktop-normal-current.json" "the existing Claude Desktop config file ($desktop_normal_config)"
+  load_existing_json_or_empty "$desktop_threep_config" "$TMP_DIR/desktop-threep-current.json" "the existing Claude Desktop 3P config file ($desktop_threep_config)"
+  load_existing_json_or_empty "$desktop_profile_path" "$TMP_DIR/desktop-profile-current.json" "the existing Claude Desktop profile file ($desktop_profile_path)"
+  load_existing_json_or_empty "$desktop_meta_path" "$TMP_DIR/desktop-meta-current.json" "the existing Claude Desktop _meta.json file ($desktop_meta_path)"
+
+  desktop_profile_meta_file="$TMP_DIR/desktop-profile-meta.json"
+  printf '{"id":"%s","name":"%s"}\n' "$CLAUDE_DESKTOP_PROFILE_ID" "$CLAUDE_DESKTOP_PROFILE_NAME" > "$desktop_profile_meta_file"
+
+  if ! "$FQ_PATH" -d json -V "$DESKTOP_DEPLOYMENT_QUERY" \
+    "$TMP_DIR/desktop-normal-current.json" \
+    < /dev/null > "$TMP_DIR/desktop-normal-out.json"; then
+    fail "could not render Claude Desktop config ($desktop_normal_config)"
+  fi
+
+  if ! "$FQ_PATH" -d json -V "$DESKTOP_DEPLOYMENT_QUERY" \
+    "$TMP_DIR/desktop-threep-current.json" \
+    < /dev/null > "$TMP_DIR/desktop-threep-out.json"; then
+    fail "could not render Claude Desktop 3P config ($desktop_threep_config)"
+  fi
+
+  if ! "$FQ_PATH" -d json -Vs "$DESKTOP_PROFILE_QUERY" \
+    "$TMP_DIR/desktop-profile-current.json" \
+    "$desktop_creds_file" \
+    < /dev/null > "$TMP_DIR/desktop-profile-out.json"; then
+    fail "could not render Claude Desktop gateway profile ($desktop_profile_path)"
+  fi
+  chmod 600 "$TMP_DIR/desktop-profile-out.json"
+
+  if ! "$FQ_PATH" -d json -Vs "$DESKTOP_META_QUERY" \
+    "$TMP_DIR/desktop-meta-current.json" \
+    "$desktop_profile_meta_file" \
+    < /dev/null > "$TMP_DIR/desktop-meta-out.json"; then
+    fail "could not render Claude Desktop _meta.json ($desktop_meta_path)"
+  fi
+
+  assert_valid_json_object "$TMP_DIR/desktop-profile-out.json" "the rendered Claude Desktop gateway profile"
+  assert_valid_json_object "$TMP_DIR/desktop-meta-out.json" "the rendered Claude Desktop _meta.json"
+  assert_valid_json_object "$TMP_DIR/desktop-threep-out.json" "the rendered Claude Desktop 3P config"
+  assert_valid_json_object "$TMP_DIR/desktop-normal-out.json" "the rendered Claude Desktop config"
+
+  commit_json_file "$TMP_DIR/desktop-profile-out.json" "$desktop_profile_path" "the Claude Desktop gateway profile"
+  commit_json_file "$TMP_DIR/desktop-meta-out.json" "$desktop_meta_path" "the Claude Desktop _meta.json"
+  commit_json_file "$TMP_DIR/desktop-threep-out.json" "$desktop_threep_config" "the Claude Desktop 3P config"
+  commit_json_file "$TMP_DIR/desktop-normal-out.json" "$desktop_normal_config" "the Claude Desktop config"
+
+  rm -f "$desktop_creds_file" "$TMP_DIR/desktop-profile-out.json"
+
+  log "Claude Desktop 3P configuration updated (profile: $CLAUDE_DESKTOP_PROFILE_NAME)."
+  if command -v pgrep >/dev/null 2>&1; then
+    case "$(uname -s)" in
+      Darwin)
+        if pgrep -x Claude >/dev/null 2>&1; then
+          log "Note: Claude Desktop appears to be running. Fully quit and reopen Claude Desktop to apply the new configuration."
+        fi
+        ;;
+      Linux)
+        if pgrep -x claude-desktop >/dev/null 2>&1; then
+          log "Note: Claude Desktop appears to be running. Fully quit and reopen Claude Desktop to apply the new configuration."
+        fi
+        ;;
+    esac
+  fi
+}
+
 log "Updated: $SETTINGS_PATH"
+configure_claude_desktop
 log "Claude configuration installed successfully. Managed values override matching local values."

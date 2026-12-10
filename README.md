@@ -8,6 +8,11 @@ The installers are organized into two independent directories:
 ## Merge behavior
 
 - Claude target: `~/.claude/settings.json` or `$CLAUDE_CONFIG_DIR/settings.json`.
+- Claude Desktop 3P target (when both `env.ANTHROPIC_AUTH_TOKEN` and a valid `env.ANTHROPIC_BASE_URL` are present in the merged Claude settings):
+  - macOS: `~/Library/Application Support/Claude-3p/configLibrary/` and `claude_desktop_config.json` in `Claude/` and `Claude-3p/`.
+  - Windows: `%LOCALAPPDATA%\Claude-3p\configLibrary\` (or the legacy Windows 10 MSIX `Packages\Claude_pzs8sxrjxfjjc\LocalCache\Local\Claude-3p\configLibrary\` directory if already in use) and `claude_desktop_config.json` in `Claude/` and `Claude-3p/`.
+  - Linux (native): `${XDG_CONFIG_HOME:-~/.config}/Claude-3p/configLibrary/` and `claude_desktop_config.json` in `Claude/` and `Claude-3p/`. Skipped on WSL (configure Claude Desktop on Windows using `claude/config.ps1`).
+  - Existing `mcpServers`, other saved profiles in `_meta.json`, and additional settings in the `Genki` profile are preserved. Claude Desktop encrypts the saved gateway API key using the OS secure storage on its next launch.
 - Codex target: `~/.codex/config.toml` or `$CODEX_HOME/config.toml`.
 - Keys that exist only in the user's local configuration are preserved.
 - New keys from the repository are added.
@@ -148,6 +153,8 @@ model = "__GENKI_DELETE_ANY__"
 | `GENKI_CONFIG_CLAUDE_PS1_URL` | CMD: override the URL of `claude/config.ps1` |
 | `GENKI_CONFIG_CODEX_PS1_URL` | CMD: override the URL of `codex/config.ps1` |
 | `CLAUDE_SETTINGS_PATH` | Override the complete Claude target file path |
+| `CLAUDE_DESKTOP_DATA_DIR` | Override the parent directory containing `Claude/` and `Claude-3p/` |
+| `GENKI_CLAUDE_DESKTOP_SKIP` | Set to `1` or `true` to skip updating Claude Desktop 3P configuration |
 | `CODEX_CONFIG_PATH` | Override the complete Codex target file path |
 | `GENKI_FQ_PATH` | Use a local `fq` binary instead of downloading the pinned version |
 | `GENKI_CODEX_EXPERIMENTAL_BEARER_TOKEN` | Provide the Genki bearer token for non-interactive Codex installation |
