@@ -83,6 +83,31 @@ function Load-ExistingJsonOrEmpty {
     Assert-ValidJsonObjectFile -FqPath $FqPath -Path $DestinationPath -Label $Label -QueryPath $ValidationQueryPath
 }
 
+function Test-FileNeedsUpdate {
+    param(
+        [string]$SourcePath,
+        [string]$DestinationPath
+    )
+
+    if (-not (Test-Path -LiteralPath $DestinationPath -PathType Leaf)) {
+        return $true
+    }
+
+    $stagedBytes = [IO.File]::ReadAllBytes($SourcePath)
+    $existingBytes = [IO.File]::ReadAllBytes($DestinationPath)
+    if ($existingBytes.Length -ne $stagedBytes.Length) {
+        return $true
+    }
+
+    for ($i = 0; $i -lt $existingBytes.Length; $i++) {
+        if ($existingBytes[$i] -ne $stagedBytes[$i]) {
+            return $true
+        }
+    }
+
+    return $false
+}
+
 function Commit-JsonFile {
     param(
         [string]$FqPath,
@@ -94,23 +119,11 @@ function Commit-JsonFile {
 
     Assert-ValidJsonObjectFile -FqPath $FqPath -Path $SourcePath -Label $Label -QueryPath $ValidationQueryPath
 
-    $stagedBytes = [IO.File]::ReadAllBytes($SourcePath)
-    if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) {
-        $existingBytes = [IO.File]::ReadAllBytes($DestinationPath)
-        if ($existingBytes.Length -eq $stagedBytes.Length) {
-            $same = $true
-            for ($i = 0; $i -lt $existingBytes.Length; $i++) {
-                if ($existingBytes[$i] -ne $stagedBytes[$i]) {
-                    $same = $false
-                    break
-                }
-            }
-            if ($same) {
-                return
-            }
-        }
+    if (-not (Test-FileNeedsUpdate -SourcePath $SourcePath -DestinationPath $DestinationPath)) {
+        return
     }
 
+    $stagedBytes = [IO.File]::ReadAllBytes($SourcePath)
     $targetDir = Split-Path -Parent $DestinationPath
     New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
 
@@ -120,6 +133,124 @@ function Commit-JsonFile {
     Move-Item -LiteralPath $script:ActiveStage -Destination $DestinationPath -Force
     $script:ActiveStage = $null
     Write-Host "Updated: $DestinationPath"
+}
+
+function Get-ClaudeDesktopProcesses {
+    $procs = @(Get-Process -Name 'claude' -ErrorAction SilentlyContinue)
+    $desktopProcs = @()
+    foreach ($p in $procs) {
+        $exePath = $null
+        try {
+            $exePath = $p.Path
+        }
+        catch {
+            $exePath = $null
+        }
+        if ([string]::IsNullOrWhiteSpace($exePath)) {
+            continue
+        }
+        if (
+            ($exePath -like '*\WindowsApps\Claude_*') -or
+            ($exePath -like '*\AnthropicClaude\*')
+        ) {
+            $desktopProcs += $p
+        }
+    }
+    return $desktopProcs
+}
+
+function Stop-ClaudeDesktop {
+    Write-Host 'Closing Claude Desktop to apply updated configuration...'
+    $procs = @(Get-ClaudeDesktopProcesses)
+    foreach ($p in $procs) {
+        try {
+            if ($p.MainWindowHandle -ne [IntPtr]::Zero) {
+                $p.CloseMainWindow() | Out-Null
+            }
+        }
+        catch {
+            # Ignore processes that already exited
+        }
+    }
+
+    for ($i = 0; $i -lt 10; $i++) {
+        if (@(Get-ClaudeDesktopProcesses).Count -eq 0) {
+            return $true
+        }
+        Start-Sleep -Milliseconds 500
+    }
+
+    $remaining = @(Get-ClaudeDesktopProcesses)
+    foreach ($p in $remaining) {
+        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+    }
+
+    for ($i = 0; $i -lt 10; $i++) {
+        if (@(Get-ClaudeDesktopProcesses).Count -eq 0) {
+            return $true
+        }
+        Start-Sleep -Milliseconds 500
+    }
+
+    return (@(Get-ClaudeDesktopProcesses).Count -eq 0)
+}
+
+function Start-ClaudeDesktop {
+    param([string]$FallbackExePath)
+
+    Write-Host 'Reopening Claude Desktop...'
+    try {
+        $app = Get-StartApps -ErrorAction SilentlyContinue | Where-Object {
+            $_.AppID -like 'Claude_pzs8sxrjxfjjc!*'
+        } | Select-Object -First 1
+        if ($null -ne $app -and -not [string]::IsNullOrWhiteSpace($app.AppID)) {
+            Start-Process -FilePath 'explorer.exe' -ArgumentList "shell:AppsFolder\$($app.AppID)"
+            return $true
+        }
+    }
+    catch {
+        # Fall back below
+    }
+
+    try {
+        $pkg = Get-AppxPackage -Name 'Claude' -ErrorAction SilentlyContinue | Where-Object {
+            $_.PackageFamilyName -eq 'Claude_pzs8sxrjxfjjc'
+        } | Select-Object -First 1
+        if ($null -ne $pkg) {
+            Start-Process -FilePath 'explorer.exe' -ArgumentList 'shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude'
+            return $true
+        }
+    }
+    catch {
+        # Fall back below
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($FallbackExePath) -and (Test-Path -LiteralPath $FallbackExePath -PathType Leaf)) {
+        Start-Process -FilePath $FallbackExePath
+        return $true
+    }
+
+    Write-Host 'Warning: could not reopen Claude Desktop automatically. Please open it manually.'
+    return $false
+}
+
+function Test-DesktopRestartAllowed {
+    param([string]$OverrideDir)
+
+    if (-not [string]::IsNullOrWhiteSpace($OverrideDir)) {
+        return $false
+    }
+
+    $noRestart = [Environment]::GetEnvironmentVariable('GENKI_CLAUDE_DESKTOP_NO_RESTART')
+    if (-not [string]::IsNullOrWhiteSpace($noRestart)) {
+        switch ($noRestart.Trim().ToLowerInvariant()) {
+            '1' { return $false }
+            'true' { return $false }
+            'yes' { return $false }
+        }
+    }
+
+    return $true
 }
 
 function Configure-ClaudeDesktop {
@@ -251,6 +382,30 @@ function Configure-ClaudeDesktop {
     $libraryDir = Join-Path $threepDir 'configLibrary'
     $profilePath = Join-Path $libraryDir "$ClaudeDesktopProfileId.json"
     $metaPath = Join-Path $libraryDir '_meta.json'
+    $syncHashPath = Join-Path $threepDir '.genki-sync-hash'
+
+    $syncInputQueryPath = Join-Path $TemporaryDirectory 'desktop-sync-input.fq'
+    [IO.File]::WriteAllText($syncInputQueryPath, '"\(.base_url)\n\(.token)"', [Text.UTF8Encoding]::new($false))
+    $syncInputFile = Join-Path $TemporaryDirectory 'desktop-sync-input.txt'
+    $syncInputText = Invoke-FqCommand -FqPath $FqPath -Arguments @('-r', '-f', $syncInputQueryPath, $credsFile) -ErrorMessage 'Could not compute Claude Desktop credential fingerprint.'
+    [IO.File]::WriteAllText($syncInputFile, ($syncInputText + "`n"), [Text.UTF8Encoding]::new($false))
+    $currentSyncHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $syncInputFile).Hash.ToLowerInvariant()
+    Remove-Item -LiteralPath $syncInputFile -Force -ErrorAction SilentlyContinue
+
+    $preserveKey = $false
+    if ((Test-Path -LiteralPath $syncHashPath -PathType Leaf) -and (Test-Path -LiteralPath $profilePath -PathType Leaf)) {
+        $existingSyncHash = (Get-Content -LiteralPath $syncHashPath -Raw).Trim().ToLowerInvariant()
+        if ($existingSyncHash -eq $currentSyncHash) {
+            $preserveKey = $true
+        }
+    }
+
+    $credsRenderQueryPath = Join-Path $TemporaryDirectory 'desktop-creds-render.fq'
+    $preserveKeyExpr = if ($preserveKey) { '. + {preserve_key: true}' } else { '. + {preserve_key: false}' }
+    [IO.File]::WriteAllText($credsRenderQueryPath, $preserveKeyExpr, [Text.UTF8Encoding]::new($false))
+    $credsRenderFile = Join-Path $TemporaryDirectory 'desktop-creds-render.json'
+    $credsRenderJson = Invoke-FqCommand -FqPath $FqPath -Arguments @('-d', 'json', '-V', '-f', $credsRenderQueryPath, $credsFile) -ErrorMessage 'Could not prepare Claude Desktop profile inputs.'
+    [IO.File]::WriteAllText($credsRenderFile, ($credsRenderJson + "`n"), [Text.UTF8Encoding]::new($false))
 
     $deploymentQueryPath = Join-Path $TemporaryDirectory 'desktop-deployment.fq'
     [IO.File]::WriteAllText($deploymentQueryPath, '.deploymentMode = "3p"', [Text.UTF8Encoding]::new($false))
@@ -262,7 +417,16 @@ function Configure-ClaudeDesktop {
 | .inferenceProvider = "gateway"
 | .inferenceCredentialKind = "static"
 | .inferenceGatewayBaseUrl = $creds.base_url
-| .inferenceGatewayApiKey = $creds.token
+| (
+    if $creds.preserve_key
+      and (.inferenceGatewayApiKey? | type == "string")
+      and (.inferenceGatewayApiKey | test("\\S"))
+    then
+      .
+    else
+      .inferenceGatewayApiKey = $creds.token
+    end
+  )
 | .inferenceGatewayAuthScheme = "bearer"
 | .disableDeploymentModeChooser = true
 '@
@@ -310,7 +474,7 @@ function Configure-ClaudeDesktop {
     Load-ExistingJsonOrEmpty -FqPath $FqPath -SourcePath $metaPath -DestinationPath $metaCurrent -Label "The existing Claude Desktop _meta.json file ($metaPath)" -ValidationQueryPath $ValidationQueryPath
 
     $profileOut = Join-Path $TemporaryDirectory 'desktop-profile-out.json'
-    $profileRendered = Invoke-FqCommand -FqPath $FqPath -Arguments @('-d', 'json', '-V', '-s', '-f', $profileQueryPath, $profileCurrent, $credsFile) -ErrorMessage "Could not render Claude Desktop gateway profile ($profilePath)."
+    $profileRendered = Invoke-FqCommand -FqPath $FqPath -Arguments @('-d', 'json', '-V', '-s', '-f', $profileQueryPath, $profileCurrent, $credsRenderFile) -ErrorMessage "Could not render Claude Desktop gateway profile ($profilePath)."
     [IO.File]::WriteAllText($profileOut, ($profileRendered + "`n"), [Text.UTF8Encoding]::new($false))
     Assert-ValidJsonObjectFile -FqPath $FqPath -Path $profileOut -Label 'The rendered Claude Desktop gateway profile' -QueryPath $ValidationQueryPath
 
@@ -335,18 +499,83 @@ function Configure-ClaudeDesktop {
         $index++
     }
 
+    $hasDesktopChanges = (
+        (Test-FileNeedsUpdate -SourcePath $profileOut -DestinationPath $profilePath) -or
+        (Test-FileNeedsUpdate -SourcePath $metaOut -DestinationPath $metaPath)
+    )
+    if (-not $hasDesktopChanges) {
+        foreach ($entry in $stagedDeploymentConfigs) {
+            if (Test-FileNeedsUpdate -SourcePath $entry.Source -DestinationPath $entry.Destination) {
+                $hasDesktopChanges = $true
+                break
+            }
+        }
+    }
+
+    if (-not $hasDesktopChanges) {
+        if (-not (Test-Path -LiteralPath $syncHashPath -PathType Leaf)) {
+            [IO.File]::WriteAllText($syncHashPath, ($currentSyncHash + "`n"), [Text.UTF8Encoding]::new($false))
+        }
+        Remove-Item -LiteralPath $credsFile, $credsRenderFile, $profileOut -Force -ErrorAction SilentlyContinue
+        Write-Host "Claude Desktop 3P configuration is already up to date (profile: $ClaudeDesktopProfileName)."
+        return
+    }
+
+    $shouldReopen = $false
+    $manualRestartNote = $false
+    $fallbackExePath = $null
+    $runningDesktop = @(Get-ClaudeDesktopProcesses)
+    if ($runningDesktop.Count -gt 0) {
+        foreach ($p in $runningDesktop) {
+            try {
+                if ($p.Path -like '*\AnthropicClaude\*') {
+                    $legacyLauncher = Join-Path (Split-Path -Parent (Split-Path -Parent $p.Path)) 'claude.exe'
+                    if (Test-Path -LiteralPath $legacyLauncher -PathType Leaf) {
+                        $fallbackExePath = $legacyLauncher
+                    }
+                    else {
+                        $fallbackExePath = $p.Path
+                    }
+                    break
+                }
+            }
+            catch {
+                # Ignore
+            }
+        }
+
+        if (Test-DesktopRestartAllowed -OverrideDir $overrideDir) {
+            if (Stop-ClaudeDesktop) {
+                $shouldReopen = $true
+            }
+            else {
+                $manualRestartNote = $true
+            }
+        }
+        elseif ([string]::IsNullOrWhiteSpace($overrideDir)) {
+            $manualRestartNote = $true
+        }
+    }
+
     Commit-JsonFile -FqPath $FqPath -SourcePath $profileOut -DestinationPath $profilePath -Label 'The Claude Desktop gateway profile' -ValidationQueryPath $ValidationQueryPath
     Commit-JsonFile -FqPath $FqPath -SourcePath $metaOut -DestinationPath $metaPath -Label 'The Claude Desktop _meta.json' -ValidationQueryPath $ValidationQueryPath
     foreach ($entry in $stagedDeploymentConfigs) {
         Commit-JsonFile -FqPath $FqPath -SourcePath $entry.Source -DestinationPath $entry.Destination -Label "The Claude Desktop config ($($entry.Destination))" -ValidationQueryPath $ValidationQueryPath
     }
 
-    Remove-Item -LiteralPath $credsFile, $profileOut -Force -ErrorAction SilentlyContinue
+    $script:ActiveStage = Join-Path $threepDir ('.genki-sync-' + [Guid]::NewGuid().ToString('N'))
+    [IO.File]::WriteAllText($script:ActiveStage, ($currentSyncHash + "`n"), [Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $script:ActiveStage -Destination $syncHashPath -Force
+    $script:ActiveStage = $null
+
+    Remove-Item -LiteralPath $credsFile, $credsRenderFile, $profileOut -Force -ErrorAction SilentlyContinue
 
     Write-Host "Claude Desktop 3P configuration updated (profile: $ClaudeDesktopProfileName)."
-    $runningClaude = Get-Process -Name 'claude' -ErrorAction SilentlyContinue
-    if ($null -ne $runningClaude) {
-        Write-Host 'Note: Claude Desktop appears to be running. Fully quit Claude Desktop (including from the system tray) and reopen it to apply the new configuration.'
+    if ($shouldReopen) {
+        Start-ClaudeDesktop -FallbackExePath $fallbackExePath | Out-Null
+    }
+    elseif ($manualRestartNote) {
+        Write-Host 'Note: Claude Desktop is still running. Fully quit Claude Desktop (including from the system tray) and reopen it to apply the new configuration.'
     }
 }
 

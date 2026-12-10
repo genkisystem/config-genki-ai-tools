@@ -518,7 +518,16 @@ DESKTOP_PROFILE_QUERY='
 | .inferenceProvider = "gateway"
 | .inferenceCredentialKind = "static"
 | .inferenceGatewayBaseUrl = $creds.base_url
-| .inferenceGatewayApiKey = $creds.token
+| (
+    if $creds.preserve_key
+      and (.inferenceGatewayApiKey? | type == "string")
+      and (.inferenceGatewayApiKey | test("\\S"))
+    then
+      .
+    else
+      .inferenceGatewayApiKey = $creds.token
+    end
+  )
 | .inferenceGatewayAuthScheme = "bearer"
 | .disableDeploymentModeChooser = true
 '
@@ -551,6 +560,103 @@ DESKTOP_META_QUERY='
   end
 | .appliedId = $profile.id
 '
+
+file_needs_update() {
+  check_src=$1
+  check_dst=$2
+  if [ ! -f "$check_dst" ] || ! cmp -s "$check_dst" "$check_src"; then
+    return 0
+  fi
+  return 1
+}
+
+is_claude_desktop_running() {
+  command -v pgrep >/dev/null 2>&1 || return 1
+  case "$(uname -s)" in
+    Darwin)
+      pgrep -x Claude >/dev/null 2>&1
+      ;;
+    Linux)
+      pgrep -x claude-desktop >/dev/null 2>&1
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+quit_claude_desktop() {
+  command -v pkill >/dev/null 2>&1 || return 1
+  case "$(uname -s)" in
+    Darwin)
+      quit_proc="Claude"
+      ;;
+    Linux)
+      quit_proc="claude-desktop"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+
+  log "Closing Claude Desktop to apply updated configuration..."
+  pkill -TERM -x "$quit_proc" >/dev/null 2>&1 || true
+
+  wait_sec=0
+  while [ "$wait_sec" -lt 8 ] && is_claude_desktop_running; do
+    sleep 1
+    wait_sec=$((wait_sec + 1))
+  done
+
+  if is_claude_desktop_running; then
+    pkill -KILL -x "$quit_proc" >/dev/null 2>&1 || true
+    wait_sec=0
+    while [ "$wait_sec" -lt 3 ] && is_claude_desktop_running; do
+      sleep 1
+      wait_sec=$((wait_sec + 1))
+    done
+  fi
+
+  if is_claude_desktop_running; then
+    return 1
+  fi
+  return 0
+}
+
+reopen_claude_desktop() {
+  case "$(uname -s)" in
+    Darwin)
+      log "Reopening Claude Desktop..."
+      if command -v open >/dev/null 2>&1; then
+        if ! open -b com.anthropic.claudefordesktop >/dev/null 2>&1; then
+          open -a Claude >/dev/null 2>&1 || log "Warning: could not reopen Claude Desktop automatically. Please open it manually."
+        fi
+      else
+        log "Warning: could not reopen Claude Desktop automatically. Please open it manually."
+      fi
+      ;;
+    Linux)
+      if command -v claude-desktop >/dev/null 2>&1; then
+        log "Reopening Claude Desktop..."
+        nohup claude-desktop >/dev/null 2>&1 </dev/null &
+      else
+        log "Warning: could not reopen Claude Desktop automatically. Please open it manually."
+      fi
+      ;;
+  esac
+}
+
+desktop_restart_allowed() {
+  if [ -n "${CLAUDE_DESKTOP_DATA_DIR:-}" ]; then
+    return 1
+  fi
+  case "${GENKI_CLAUDE_DESKTOP_NO_RESTART:-}" in
+    1|true|TRUE|yes|YES)
+      return 1
+      ;;
+  esac
+  return 0
+}
 
 configure_claude_desktop() {
   case "${GENKI_CLAUDE_DESKTOP_SKIP:-}" in
@@ -622,6 +728,35 @@ configure_claude_desktop() {
   desktop_library_dir="$DESKTOP_THREEP_DIR/configLibrary"
   desktop_profile_path="$desktop_library_dir/${CLAUDE_DESKTOP_PROFILE_ID}.json"
   desktop_meta_path="$desktop_library_dir/_meta.json"
+  desktop_sync_hash_path="$DESKTOP_THREEP_DIR/.genki-sync-hash"
+
+  desktop_sync_input="$TMP_DIR/desktop-sync-input.txt"
+  if ! "$FQ_PATH" -r '"\(.base_url)\n\(.token)"' "$desktop_creds_file" < /dev/null > "$desktop_sync_input"; then
+    fail "could not compute Claude Desktop credential fingerprint"
+  fi
+  chmod 600 "$desktop_sync_input"
+  desktop_sync_hash=$(sha256 "$desktop_sync_input")
+  rm -f "$desktop_sync_input"
+
+  desktop_preserve_key="false"
+  if [ -f "$desktop_sync_hash_path" ] && [ -f "$desktop_profile_path" ]; then
+    existing_sync_hash=$(tr -d '\r\n[:space:]' < "$desktop_sync_hash_path")
+    if [ "$existing_sync_hash" = "$desktop_sync_hash" ]; then
+      desktop_preserve_key="true"
+    fi
+  fi
+
+  desktop_creds_with_flag="$TMP_DIR/desktop-creds-render.json"
+  if [ "$desktop_preserve_key" = "true" ]; then
+    if ! "$FQ_PATH" -d json -V '. + {preserve_key: true}' "$desktop_creds_file" < /dev/null > "$desktop_creds_with_flag"; then
+      fail "could not prepare Claude Desktop profile inputs"
+    fi
+  else
+    if ! "$FQ_PATH" -d json -V '. + {preserve_key: false}' "$desktop_creds_file" < /dev/null > "$desktop_creds_with_flag"; then
+      fail "could not prepare Claude Desktop profile inputs"
+    fi
+  fi
+  chmod 600 "$desktop_creds_with_flag"
 
   load_existing_json_or_empty "$desktop_normal_config" "$TMP_DIR/desktop-normal-current.json" "the existing Claude Desktop config file ($desktop_normal_config)"
   load_existing_json_or_empty "$desktop_threep_config" "$TMP_DIR/desktop-threep-current.json" "the existing Claude Desktop 3P config file ($desktop_threep_config)"
@@ -645,7 +780,7 @@ configure_claude_desktop() {
 
   if ! "$FQ_PATH" -d json -Vs "$DESKTOP_PROFILE_QUERY" \
     "$TMP_DIR/desktop-profile-current.json" \
-    "$desktop_creds_file" \
+    "$desktop_creds_with_flag" \
     < /dev/null > "$TMP_DIR/desktop-profile-out.json"; then
     fail "could not render Claude Desktop gateway profile ($desktop_profile_path)"
   fi
@@ -663,27 +798,57 @@ configure_claude_desktop() {
   assert_valid_json_object "$TMP_DIR/desktop-threep-out.json" "the rendered Claude Desktop 3P config"
   assert_valid_json_object "$TMP_DIR/desktop-normal-out.json" "the rendered Claude Desktop config"
 
+  desktop_has_changes="false"
+  if file_needs_update "$TMP_DIR/desktop-profile-out.json" "$desktop_profile_path" \
+    || file_needs_update "$TMP_DIR/desktop-meta-out.json" "$desktop_meta_path" \
+    || file_needs_update "$TMP_DIR/desktop-threep-out.json" "$desktop_threep_config" \
+    || file_needs_update "$TMP_DIR/desktop-normal-out.json" "$desktop_normal_config"; then
+    desktop_has_changes="true"
+  fi
+
+  if [ "$desktop_has_changes" != "true" ]; then
+    chmod 600 "$desktop_profile_path"
+    if [ ! -f "$desktop_sync_hash_path" ]; then
+      printf '%s\n' "$desktop_sync_hash" > "$desktop_sync_hash_path"
+      chmod 600 "$desktop_sync_hash_path"
+    fi
+    rm -f "$desktop_creds_file" "$desktop_creds_with_flag" "$TMP_DIR/desktop-profile-out.json"
+    log "Claude Desktop 3P configuration is already up to date (profile: $CLAUDE_DESKTOP_PROFILE_NAME)."
+    return 0
+  fi
+
+  desktop_should_reopen="false"
+  desktop_manual_restart_note="false"
+  if desktop_restart_allowed; then
+    if is_claude_desktop_running; then
+      if quit_claude_desktop; then
+        desktop_should_reopen="true"
+      else
+        desktop_manual_restart_note="true"
+      fi
+    fi
+  elif [ -z "${CLAUDE_DESKTOP_DATA_DIR:-}" ] && is_claude_desktop_running; then
+    desktop_manual_restart_note="true"
+  fi
+
   commit_json_file "$TMP_DIR/desktop-profile-out.json" "$desktop_profile_path" "the Claude Desktop gateway profile"
   commit_json_file "$TMP_DIR/desktop-meta-out.json" "$desktop_meta_path" "the Claude Desktop _meta.json"
   commit_json_file "$TMP_DIR/desktop-threep-out.json" "$desktop_threep_config" "the Claude Desktop 3P config"
   commit_json_file "$TMP_DIR/desktop-normal-out.json" "$desktop_normal_config" "the Claude Desktop config"
 
-  rm -f "$desktop_creds_file" "$TMP_DIR/desktop-profile-out.json"
+  ACTIVE_STAGE=$(mktemp "$DESKTOP_THREEP_DIR/.genki-sync.XXXXXX")
+  printf '%s\n' "$desktop_sync_hash" > "$ACTIVE_STAGE"
+  chmod 600 "$ACTIVE_STAGE"
+  mv -f "$ACTIVE_STAGE" "$desktop_sync_hash_path"
+  ACTIVE_STAGE=""
+
+  rm -f "$desktop_creds_file" "$desktop_creds_with_flag" "$TMP_DIR/desktop-profile-out.json"
 
   log "Claude Desktop 3P configuration updated (profile: $CLAUDE_DESKTOP_PROFILE_NAME)."
-  if command -v pgrep >/dev/null 2>&1; then
-    case "$(uname -s)" in
-      Darwin)
-        if pgrep -x Claude >/dev/null 2>&1; then
-          log "Note: Claude Desktop appears to be running. Fully quit and reopen Claude Desktop to apply the new configuration."
-        fi
-        ;;
-      Linux)
-        if pgrep -x claude-desktop >/dev/null 2>&1; then
-          log "Note: Claude Desktop appears to be running. Fully quit and reopen Claude Desktop to apply the new configuration."
-        fi
-        ;;
-    esac
+  if [ "$desktop_should_reopen" = "true" ]; then
+    reopen_claude_desktop
+  elif [ "$desktop_manual_restart_note" = "true" ]; then
+    log "Note: Claude Desktop is still running. Fully quit and reopen Claude Desktop to apply the new configuration."
   fi
 }
 

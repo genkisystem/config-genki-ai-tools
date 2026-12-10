@@ -12,7 +12,8 @@ The installers are organized into two independent directories:
   - macOS: `~/Library/Application Support/Claude-3p/configLibrary/` and `claude_desktop_config.json` in `Claude/` and `Claude-3p/`.
   - Windows: `%LOCALAPPDATA%\Claude-3p\configLibrary\` (or the legacy Windows 10 MSIX `Packages\Claude_pzs8sxrjxfjjc\LocalCache\Local\Claude-3p\configLibrary\` directory if already in use) and `claude_desktop_config.json` in `Claude/` and `Claude-3p/`.
   - Linux (native): `${XDG_CONFIG_HOME:-~/.config}/Claude-3p/configLibrary/` and `claude_desktop_config.json` in `Claude/` and `Claude-3p/`. Skipped on WSL (configure Claude Desktop on Windows using `claude/config.ps1`).
-  - Existing `mcpServers`, other saved profiles in `_meta.json`, and additional settings in the `Genki` profile are preserved. Claude Desktop encrypts the saved gateway API key using the OS secure storage on its next launch.
+  - Existing `mcpServers`, other saved profiles in `_meta.json`, and additional settings in the `Genki` profile are preserved. Claude Desktop encrypts the saved gateway API key using the OS secure storage on its next launch, and subsequent runs preserve that encrypted key until `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_BASE_URL` changes.
+  - When Claude Desktop is already running and its 3P configuration changes, the installer closes Claude Desktop before writing the updated files and reopens it automatically afterward. If no Claude Desktop files change, running Claude Desktop instances are left untouched.
 - Codex target: `~/.codex/config.toml` or `$CODEX_HOME/config.toml`.
 - Keys that exist only in the user's local configuration are preserved.
 - New keys from the repository are added.
@@ -155,6 +156,7 @@ model = "__GENKI_DELETE_ANY__"
 | `CLAUDE_SETTINGS_PATH` | Override the complete Claude target file path |
 | `CLAUDE_DESKTOP_DATA_DIR` | Override the parent directory containing `Claude/` and `Claude-3p/` |
 | `GENKI_CLAUDE_DESKTOP_SKIP` | Set to `1` or `true` to skip updating Claude Desktop 3P configuration |
+| `GENKI_CLAUDE_DESKTOP_NO_RESTART` | Set to `1` or `true` to disable automatically closing and reopening a running Claude Desktop instance |
 | `CODEX_CONFIG_PATH` | Override the complete Codex target file path |
 | `GENKI_FQ_PATH` | Use a local `fq` binary instead of downloading the pinned version |
 | `GENKI_CODEX_EXPERIMENTAL_BEARER_TOKEN` | Provide the Genki bearer token for non-interactive Codex installation |

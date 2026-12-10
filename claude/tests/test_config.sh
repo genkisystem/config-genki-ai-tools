@@ -7,7 +7,7 @@ FQ_PATH=${GENKI_FQ_PATH:-}
 GENKI_DESKTOP_PROFILE_ID='7f3c9a2e-4d1b-4e8a-9c5f-2a6b8d0e4f1a'
 export GENKI_CLAUDE_ANTHROPIC_AUTH_TOKEN='test-anthropic-token'
 export GENKI_CLAUDE_ANTHROPIC_BASE_URL='https://claude.test.example'
-unset XDG_CONFIG_HOME CLAUDE_DESKTOP_DATA_DIR GENKI_CLAUDE_DESKTOP_SKIP WSL_DISTRO_NAME WSL_INTEROP
+unset XDG_CONFIG_HOME CLAUDE_DESKTOP_DATA_DIR GENKI_CLAUDE_DESKTOP_SKIP GENKI_CLAUDE_DESKTOP_NO_RESTART WSL_DISTRO_NAME WSL_INTEROP
 
 if [ -z "$FQ_PATH" ] || [ ! -x "$FQ_PATH" ]; then
   printf 'Set GENKI_FQ_PATH to an executable fq v0.17.0 binary.\n' >&2
@@ -293,5 +293,48 @@ fi
 
 test "$("$FQ_PATH" -r '.deploymentMode' "$BAD_META_DATA/Claude/claude_desktop_config.json")" = "1p"
 test ! -e "$BAD_META_DATA/Claude-3p/configLibrary/${GENKI_DESKTOP_PROFILE_ID}.json"
+
+# Simulate Claude Desktop encrypting inferenceGatewayApiKey in place:
+# re-running with unchanged credentials must preserve the encrypted key and avoid backups/restarts.
+ENC_HOME="$TEST_HOME/encrypted-preserve"
+ENC_DATA="$ENC_HOME/desktop"
+ENC_LOG="$TEST_HOME/encrypted-preserve.log"
+mkdir -p "$ENC_HOME/.claude"
+printf '{"env":{"ANTHROPIC_AUTH_TOKEN":"my-key-1","ANTHROPIC_BASE_URL":"https://llm-internal.genkisol.com"}}\n' > "$ENC_HOME/.claude/settings.json"
+
+HOME="$ENC_HOME" \
+CLAUDE_DESKTOP_DATA_DIR="$ENC_DATA" \
+GENKI_CLAUDE_SETTINGS_URL="file://$CLAUDE_DIR/tests/fixtures/source/settings.json" \
+GENKI_CLAUDE_DELETE_URL="file://$CLAUDE_DIR/tests/fixtures/source/delete.json" \
+GENKI_FQ_PATH="$FQ_PATH" \
+  sh "$CLAUDE_DIR/config.sh"
+
+ENC_PROFILE="$ENC_DATA/Claude-3p/configLibrary/${GENKI_DESKTOP_PROFILE_ID}.json"
+"$FQ_PATH" -d json -V '.inferenceGatewayApiKey = "enc:v1:simulated-ciphertext"' "$ENC_PROFILE" < /dev/null > "$ENC_PROFILE.tmp"
+mv "$ENC_PROFILE.tmp" "$ENC_PROFILE"
+
+HOME="$ENC_HOME" \
+CLAUDE_DESKTOP_DATA_DIR="$ENC_DATA" \
+GENKI_CLAUDE_SETTINGS_URL="file://$CLAUDE_DIR/tests/fixtures/source/settings.json" \
+GENKI_CLAUDE_DELETE_URL="file://$CLAUDE_DIR/tests/fixtures/source/delete.json" \
+GENKI_FQ_PATH="$FQ_PATH" \
+  sh "$CLAUDE_DIR/config.sh" >"$ENC_LOG" 2>&1
+
+grep -F 'Claude Desktop 3P configuration is already up to date' "$ENC_LOG" >/dev/null
+test "$("$FQ_PATH" -r '.inferenceGatewayApiKey' "$ENC_PROFILE")" = "enc:v1:simulated-ciphertext"
+test "$(find "$ENC_DATA" -name '*.bak.*' | wc -l | tr -d ' ')" = "0"
+
+# Rotating token in settings.json must replace the encrypted key with the new token
+printf '{"env":{"ANTHROPIC_AUTH_TOKEN":"my-key-2","ANTHROPIC_BASE_URL":"https://llm-internal.genkisol.com"}}\n' > "$ENC_HOME/.claude/settings.json"
+
+HOME="$ENC_HOME" \
+CLAUDE_DESKTOP_DATA_DIR="$ENC_DATA" \
+GENKI_CLAUDE_SETTINGS_URL="file://$CLAUDE_DIR/tests/fixtures/source/settings.json" \
+GENKI_CLAUDE_DELETE_URL="file://$CLAUDE_DIR/tests/fixtures/source/delete.json" \
+GENKI_FQ_PATH="$FQ_PATH" \
+  sh "$CLAUDE_DIR/config.sh"
+
+test "$("$FQ_PATH" -r '.inferenceGatewayApiKey' "$ENC_PROFILE")" = "my-key-2"
+test "$(find "$ENC_DATA" -name '*.bak.*' | wc -l | tr -d ' ')" = "1"
 
 printf 'Claude installer test passed.\n'
