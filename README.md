@@ -63,6 +63,37 @@ irm https://raw.githubusercontent.com/genkisystem/config-genki-ai-tools/main/cla
 curl -fsSL https://raw.githubusercontent.com/genkisystem/config-genki-ai-tools/main/claude/config.cmd -o config.cmd && config.cmd && del config.cmd
 ```
 
+## Reset Claude Code and Claude Desktop (for testing)
+
+To reset local Claude Code and Claude Desktop state back to a clean post-install state (without uninstalling the apps or touching `~/Claude` user files), run the reset script. Existing files are moved into `~/.genki-claude-reset-backups/<timestamp>/` with a manifest so you can restore them afterward.
+
+### macOS, Linux, WSL
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/genkisystem/config-genki-ai-tools/main/claude/reset.sh | bash
+```
+
+Restore the latest backup after testing:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/genkisystem/config-genki-ai-tools/main/claude/reset.sh | \
+  GENKI_CLAUDE_RESTORE_BACKUP=latest bash
+```
+
+### Windows PowerShell
+
+```powershell
+irm https://raw.githubusercontent.com/genkisystem/config-genki-ai-tools/main/claude/reset.ps1 | iex
+```
+
+Restore the latest backup after testing:
+
+```powershell
+$env:GENKI_CLAUDE_RESTORE_BACKUP = 'latest'
+irm https://raw.githubusercontent.com/genkisystem/config-genki-ai-tools/main/claude/reset.ps1 | iex
+Remove-Item Env:GENKI_CLAUDE_RESTORE_BACKUP
+```
+
 ## Install Codex configuration
 
 ### macOS, Linux, WSL
@@ -157,6 +188,8 @@ model = "__GENKI_DELETE_ANY__"
 | `CLAUDE_DESKTOP_DATA_DIR` | Override the parent directory containing `Claude/` and `Claude-3p/` |
 | `GENKI_CLAUDE_DESKTOP_SKIP` | Set to `1` or `true` to skip updating Claude Desktop 3P configuration |
 | `GENKI_CLAUDE_DESKTOP_NO_RESTART` | Set to `1` or `true` to disable automatically closing and reopening a running Claude Desktop instance |
+| `GENKI_CLAUDE_RESET_BACKUP_DIR` | Override the directory where `claude/reset.sh` and `claude/reset.ps1` store backups |
+| `GENKI_CLAUDE_RESTORE_BACKUP` | Set to `latest` or a backup directory path to restore a prior `claude/reset` backup |
 | `CODEX_CONFIG_PATH` | Override the complete Codex target file path |
 | `GENKI_FQ_PATH` | Use a local `fq` binary instead of downloading the pinned version |
 | `GENKI_CODEX_EXPERIMENTAL_BEARER_TOKEN` | Provide the Genki bearer token for non-interactive Codex installation |
